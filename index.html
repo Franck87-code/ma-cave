@@ -3034,7 +3034,19 @@ async function readLabel(photoData) {
   }
   throw new Error(errs.join(' • '));
 }
-const GEMINI_MODELS = ['gemini-3.8-flash', 'gemini-2.5-flash', 'gemini-3.5-flash'];
+let GEMINI_MODELS = ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-2.5-flash'];
+// Google retire des modèles régulièrement : on demande à Google la liste de ceux que la clé peut utiliser.
+async function geminiDiscoverModels(key) {
+  const r = await fetchT('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', { headers: { 'x-goog-api-key': key } }, 15000);
+  if (!r.ok) return [];
+  const j = await r.json();
+  const names = (j.models || [])
+    .filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
+    .map(m => String(m.name || '').replace(/^models\//, ''))
+    .filter(n => /^gemini-[\d.]+-flash/.test(n) && !/image|tts|live|audio|embed|thinking|robotics|computer/.test(n));
+  names.sort((a, b) => (/lite/.test(a) - /lite/.test(b)) || b.localeCompare(a, 'en', { numeric: true }));
+  return names;
+}
 const _deadModels = new Set();
 function geminiModelOrder() {
   let last = ''; try { last = localStorage.getItem('cave_cvd102dz_gem_model') || ''; } catch (e) {}
@@ -3048,8 +3060,17 @@ async function geminiReadLabel(photoData) {
   const base64 = photoData.split(',')[1];
   const mime = photoData.substring(photoData.indexOf(':') + 1, photoData.indexOf(';')) || 'image/jpeg';
   const started = Date.now();
-  let data = null, lastErr = '';
-  for (const model of geminiModelOrder()) {
+  let data = null, lastErr = '', discovered = false, tried = new Set();
+  for (let _i = 0; _i < 12; _i++) {
+    let model = geminiModelOrder().find(x => !tried.has(x));
+    if (!model) {
+      if (discovered) break;
+      discovered = true;
+      try { const found = await geminiDiscoverModels(apiKey); if (found.length) { GEMINI_MODELS = found; _deadModels.clear(); } } catch (e) {}
+      model = geminiModelOrder().find(x => !tried.has(x));
+      if (!model) break;
+    }
+    tried.add(model);
     if (lastErr && Date.now() - started > 50000) break;     // inutile d'attendre davantage
     const gc = { responseMimeType: 'application/json' };
     if (/2\.5/.test(model)) gc.thinkingConfig = { thinkingBudget: 0 };   // réponse bien plus rapide
@@ -3462,7 +3483,7 @@ function saveKey(kind) {
   } catch (e) { status.textContent = '⚠️ Impossible d\'enregistrer ici : ouvrez l\'appli dans Chrome (le stockage est bloqué).'; return; }
   const prefix = kind === 'claude' ? 'sk-ant-' : 'AIza';
   if (!val) showToast('Clé supprimée.');
-  else if (!val.startsWith(prefix)) showToast('⚠️ Enregistrée, mais une clé ' + (kind === 'claude' ? 'Claude' : 'Gemini') + ' commence normalement par ' + prefix);
+  else if (!val.startsWith(prefix)) showToast('Enregistrée. Une clé ' + (kind === 'claude' ? 'Claude' : 'Gemini') + ' commence en général par ' + prefix + ' : appuyez sur « Tester » pour vérifier.');
   else showToast('✅ Clé enregistrée !');
   loadGeminiApiKeyUI();
 }
@@ -3480,9 +3501,22 @@ async function testKey(kind) {
         headers: { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
         body: JSON.stringify({ model: CLAUDE_MODELS[0], max_tokens: 8, messages: [{ role: 'user', content: 'ok' }] }) }, 20000);
     } else {
-      resp = await fetchT('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent', { method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-        body: JSON.stringify({ contents: [{ parts: [{ text: 'ok' }] }] }) }, 20000);
+      let tried = new Set(), disc = false;
+      for (let i = 0; i < 12; i++) {
+        let model = geminiModelOrder().find(x => !tried.has(x));
+        if (!model) {
+          if (disc) break; disc = true;
+          try { const f = await geminiDiscoverModels(key); if (f.length) { GEMINI_MODELS = f; _deadModels.clear(); } } catch (e) {}
+          model = geminiModelOrder().find(x => !tried.has(x)); if (!model) break;
+        }
+        tried.add(model);
+        resp = await fetchT('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', { method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+          body: JSON.stringify({ contents: [{ parts: [{ text: 'ok' }] }] }) }, 20000);
+        if (resp.ok) { try { localStorage.setItem('cave_cvd102dz_gem_model', model); } catch (e) {} break; }
+        if (resp.status === 404) { _deadModels.add(model); continue; }
+        break;
+      }
     }
     if (resp.ok) { status.textContent = '✅ Clé valide : le service répond.'; return; }
     let msg = ''; try { const j = await resp.json(); msg = (j.error && j.error.message) || ''; } catch (e) {}
